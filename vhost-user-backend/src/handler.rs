@@ -7,10 +7,10 @@ use std::error;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
-#[cfg(feature = "postcopy")]
-use std::os::fd::FromRawFd;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
+#[cfg(feature = "postcopy")]
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use crate::bitmap::{BitmapReplace, MemRegionBitmap, MmapLogReg};
@@ -41,6 +41,32 @@ use super::event_loop::VringEpollHandler;
 use super::event_loop::{VringEpollError, VringEpollResult};
 use super::vring::VringT;
 use super::GM;
+
+// The waiter must be able to release faults even when the control
+// thread holds the handler lock while reading the used ring.
+#[cfg(feature = "postcopy")]
+#[derive(Default)]
+pub(crate) struct Postcopy {
+    pub(crate) uffd: Option<Uffd>,
+    pub(crate) closed: bool,
+    pub(crate) aborted: bool,
+    pub(crate) setup_incomplete: bool,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[cfg(feature = "postcopy")]
+impl Postcopy {
+    /// Release registrations before the last local descriptor.
+    pub(crate) fn release(&mut self) {
+        if let Some(uffd) = &self.uffd {
+            for (addr, len) in self.ranges.drain(..) {
+                let _ = uffd.unregister(addr, len);
+            }
+        }
+
+        self.uffd = None;
+    }
+}
 
 // vhost in the kernel usually supports 509 mem slots.
 // The 509 used to be the KVM limit, it supported 512, but 3 were used
@@ -105,7 +131,7 @@ pub struct VhostUserHandler<T: VhostUserBackend> {
     atomic_mem: GM<T::Bitmap>,
     vrings: Vec<T::Vring>,
     #[cfg(feature = "postcopy")]
-    uffd: Option<Uffd>,
+    pub(crate) postcopy: Arc<Mutex<Postcopy>>,
     // memory mapped while postcopy is listening, published once the frontend acks it
     #[cfg(feature = "postcopy")]
     pending_mem: Option<GuestMemoryMmap<T::Bitmap>>,
@@ -169,7 +195,7 @@ where
             atomic_mem,
             vrings,
             #[cfg(feature = "postcopy")]
-            uffd: None,
+            postcopy: Arc::default(),
             #[cfg(feature = "postcopy")]
             pending_mem: None,
             worker_threads,
@@ -184,6 +210,16 @@ impl<T: VhostUserBackend> VhostUserHandler<T> {
         }
     }
 
+    fn remove_mapping(&mut self, gpa: u64) {
+        if let Some(index) = self.mappings.iter().position(|m| m.gpa_base == gpa) {
+            let _mapping = self.mappings.remove(index);
+            #[cfg(feature = "postcopy")]
+            self.postcopy_state()
+                .ranges
+                .retain(|&(addr, _)| addr != _mapping.local_addr);
+        }
+    }
+
     fn vmm_va_to_gpa(&self, vmm_va: u64) -> VhostUserHandlerResult<u64> {
         for mapping in self.mappings.iter() {
             if vmm_va >= mapping.vmm_addr && vmm_va < mapping.vmm_addr + mapping.size {
@@ -194,12 +230,17 @@ impl<T: VhostUserBackend> VhostUserHandler<T> {
         Err(VhostUserHandlerError::MissingMemoryMapping)
     }
 
+    #[cfg(feature = "postcopy")]
+    fn postcopy_state(&self) -> MutexGuard<'_, Postcopy> {
+        self.postcopy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     // Register a region mapped while postcopy is listening with userfaultfd.
     // This must happen before the region is visible to the vrings and the
     // backend, or they could populate pages behind the frontend's back.
     #[cfg(feature = "postcopy")]
-    fn postcopy_register(&self, mapping: &AddrMapping) -> VhostUserResult<()> {
-        let Some(ref uffd) = self.uffd else {
+    fn postcopy_register(state: &mut Postcopy, mapping: &AddrMapping) -> VhostUserResult<()> {
+        let Some(ref uffd) = state.uffd else {
             return Err(VhostUserError::ReqHandlerError(io::Error::other(
                 "No registered UFFD handler",
             )));
@@ -224,7 +265,9 @@ impl<T: VhostUserBackend> VhostUserHandler<T> {
         }
 
         uffd.register(mapping.local_addr, mapping.size)
-            .map_err(VhostUserError::ReqHandlerError)
+            .map_err(VhostUserError::ReqHandlerError)?;
+        state.ranges.push((mapping.local_addr, mapping.size));
+        Ok(())
     }
 }
 
@@ -376,11 +419,20 @@ where
         if postcopy_listening.is_some() {
             return Err(VhostUserError::InvalidOperation("postcopy not enabled"));
         }
+        #[cfg(feature = "postcopy")]
+        if postcopy_listening != Some(true) {
+            let slot = self.postcopy_state();
+            if slot.uffd.is_some() || slot.setup_incomplete {
+                return Err(VhostUserError::InvalidOperation(
+                    "postcopy setup requires listen",
+                ));
+            }
+        }
 
         // We need to create tuple of ranges from the list of VhostUserMemoryRegion
         // that we get from the caller.
-        let mut regions = Vec::new();
-        let mut mappings: Vec<AddrMapping> = Vec::new();
+        let mut regions = Vec::with_capacity(ctx.len());
+        let mut mappings = Vec::with_capacity(ctx.len());
 
         for (region, file) in ctx.iter().zip(files) {
             let guest_region = GuestRegionMmap::new(
@@ -397,10 +449,6 @@ where
                 size: region.memory_size,
                 gpa_base: region.guest_phys_addr,
             };
-            #[cfg(feature = "postcopy")]
-            if postcopy_listening == Some(true) {
-                self.postcopy_register(&mapping)?;
-            }
             mappings.push(mapping);
             regions.push(guest_region);
         }
@@ -410,6 +458,19 @@ where
 
         #[cfg(feature = "postcopy")]
         if postcopy_listening == Some(true) {
+            // Register only after the full table has been validated. Hold
+            // the slot until all new addresses have live owners.
+            {
+                let mut slot = self.postcopy_state();
+                let start = slot.ranges.len();
+                slot.setup_incomplete = true;
+                for mapping in &mappings {
+                    if let Err(err) = Self::postcopy_register(&mut slot, mapping) {
+                        slot.ranges.truncate(start);
+                        return Err(err);
+                    }
+                }
+            }
             let bases = mappings.iter().map(|mapping| mapping.local_addr).collect();
             self.pending_mem = Some(mem);
             self.mappings = mappings;
@@ -424,7 +485,6 @@ where
             .update_memory(self.atomic_mem.clone())
             .map_err(|e| VhostUserError::ReqHandlerError(io::Error::other(e)))?;
         self.mappings = mappings;
-
         Ok(None)
     }
 
@@ -486,6 +546,10 @@ where
             let idx = vring
                 .queue_used_idx()
                 .map_err(|_| VhostUserError::BackendInternalError)?;
+            #[cfg(feature = "postcopy")]
+            if self.postcopy_state().aborted {
+                return Err(VhostUserError::InvalidOperation("aborted used ring setup"));
+            }
             vring.set_queue_next_used(idx);
 
             Ok(())
@@ -690,6 +754,15 @@ where
         if postcopy_listening.is_some() {
             return Err(VhostUserError::InvalidOperation("postcopy not enabled"));
         }
+        #[cfg(feature = "postcopy")]
+        if postcopy_listening != Some(true) {
+            let slot = self.postcopy_state();
+            if slot.uffd.is_some() || slot.setup_incomplete {
+                return Err(VhostUserError::InvalidOperation(
+                    "postcopy setup requires listen",
+                ));
+            }
+        }
 
         let guest_region = Arc::new(
             GuestRegionMmap::new(
@@ -710,12 +783,13 @@ where
         };
         #[cfg(feature = "postcopy")]
         if postcopy_listening == Some(true) {
-            self.postcopy_register(&addr_mapping)?;
             let mem = match &self.pending_mem {
                 Some(pending_mem) => pending_mem.insert_region(guest_region),
                 None => self.atomic_mem.memory().insert_region(guest_region),
             }
             .map_err(|e| VhostUserError::ReqHandlerError(io::Error::other(e)))?;
+            Self::postcopy_register(&mut self.postcopy_state(), &addr_mapping)?;
+            self.postcopy_state().setup_incomplete = true;
             let base = addr_mapping.local_addr;
             self.pending_mem = Some(mem);
             self.mappings.push(addr_mapping);
@@ -746,8 +820,7 @@ where
                 .remove_region(GuestAddress(region.guest_phys_addr), region.memory_size)
                 .map_err(|e| VhostUserError::ReqHandlerError(io::Error::other(e)))?;
             self.pending_mem = Some(mem);
-            self.mappings
-                .retain(|mapping| mapping.gpa_base != region.guest_phys_addr);
+            self.remove_mapping(region.guest_phys_addr);
             return Ok(());
         }
 
@@ -763,8 +836,7 @@ where
             .update_memory(self.atomic_mem.clone())
             .map_err(|e| VhostUserError::ReqHandlerError(io::Error::other(e)))?;
 
-        self.mappings
-            .retain(|mapping| mapping.gpa_base != region.guest_phys_addr);
+        self.remove_mapping(region.guest_phys_addr);
 
         Ok(())
     }
@@ -794,32 +866,24 @@ where
 
     #[cfg(feature = "postcopy")]
     fn postcopy_advice(&mut self) -> VhostUserResult<File> {
+        self.postcopy_state().setup_incomplete = true;
         let uffd = Uffd::new().map_err(VhostUserError::ReqHandlerError)?;
 
-        // We need to duplicate the uffd fd because we need both
-        // to return File with fd and store fd inside uffd.
-        //
-        // SAFETY:
-        // We know that uffd is correctly created.
-        // This means fd inside uffd is also a valid fd.
-        // Duplicating a valid fd is safe.
-        let uffd_dup = unsafe { libc::dup(uffd.as_raw_fd()) };
-        if uffd_dup < 0 {
-            return Err(VhostUserError::ReqHandlerError(io::Error::last_os_error()));
+        let uffd_file = uffd
+            .try_clone_file()
+            .map_err(VhostUserError::ReqHandlerError)?;
+        let mut state = self.postcopy_state();
+        if state.closed {
+            return Err(VhostUserError::Disconnected);
         }
-
-        // SAFETY:
-        // We know that uffd_dup is a valid fd.
-        let uffd_file = unsafe { File::from_raw_fd(uffd_dup) };
-
-        self.uffd = Some(uffd);
+        state.uffd = Some(uffd);
 
         Ok(uffd_file)
     }
 
     #[cfg(feature = "postcopy")]
     fn postcopy_listen(&mut self) -> VhostUserResult<()> {
-        if self.uffd.is_none() {
+        if self.postcopy_state().uffd.is_none() {
             return Err(VhostUserError::ReqHandlerError(io::Error::other(
                 "No registered UFFD handler",
             )));
@@ -830,7 +894,16 @@ where
 
     #[cfg(feature = "postcopy")]
     fn postcopy_end(&mut self) -> VhostUserResult<()> {
-        self.uffd = None;
+        if self.pending_mem.is_some() {
+            return Err(VhostUserError::InvalidOperation(
+                "postcopy memory regions not acknowledged",
+            ));
+        }
+        {
+            let mut slot = self.postcopy_state();
+            slot.uffd = None;
+            slot.ranges.clear();
+        }
         for mapping in self.mappings.iter() {
             // SAFETY: The range is a mapping we own
             let ret = unsafe {
@@ -848,7 +921,7 @@ where
                 );
             }
         }
-        self.postcopy_ack_mem_regions()
+        Ok(())
     }
 
     #[cfg(feature = "postcopy")]
@@ -863,6 +936,10 @@ where
             .update_memory(self.atomic_mem.clone())
             .map_err(|e| VhostUserError::ReqHandlerError(io::Error::other(e)))?;
 
+        let mut slot = self.postcopy_state();
+        slot.ranges
+            .retain(|&(a, _)| self.mappings.iter().any(|m| m.local_addr == a));
+        slot.setup_incomplete = false;
         Ok(())
     }
 
@@ -910,6 +987,14 @@ where
 
 impl<T: VhostUserBackend> Drop for VhostUserHandler<T> {
     fn drop(&mut self) {
+        // Release pending faults before joining a blocked queue.
+        #[cfg(feature = "postcopy")]
+        {
+            let mut slot = self.postcopy_state();
+            slot.closed = true;
+            slot.aborted |= slot.uffd.is_some();
+            slot.release();
+        }
         // Signal all working threads to exit.
         self.send_exit_event();
 
@@ -1042,7 +1127,9 @@ mod tests {
         #[test]
         fn test_regions_registered() {
             let mut handler = new_handler();
-            handler.postcopy_advice().unwrap();
+            let reply = handler.postcopy_advice().unwrap();
+            let flags = nix::fcntl::fcntl(&reply, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
             handler.postcopy_listen().unwrap();
 
             let table = VhostUserMemoryRegion::new(0x100000, 0x10000, 0x7000_0000, 0);

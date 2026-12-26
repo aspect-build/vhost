@@ -5,11 +5,18 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 
 const UFFDIO_API: libc::Ioctl = libc::_IOWR::<UffdioApi>(0xaa, 0x3f);
+const UFFDIO_UNREGISTER: libc::Ioctl = libc::_IOR::<UffdioRange>(0xaa, 0x01);
 const UFFDIO_REGISTER: libc::Ioctl = libc::_IOWR::<UffdioRegister>(0xaa, 0x00);
 const USERFAULTFD_IOC_NEW: libc::Ioctl = libc::_IO(0xaa, 0x00);
 
 const UFFD_API: u64 = 0xaa;
 const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+
+#[repr(C)]
+struct UffdioRange {
+    start: u64,
+    len: u64,
+}
 
 #[repr(C)]
 struct UffdioApi {
@@ -72,6 +79,26 @@ impl Uffd {
         Ok(Uffd(uffd))
     }
 
+    /// Duplicate the descriptor for the ADVISE reply with close-on-exec.
+    pub(crate) fn try_clone_file(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
+
+    /// Wake pending faults even when the frontend retains its descriptor.
+    pub(crate) fn unregister(&self, addr: u64, len: u64) -> io::Result<()> {
+        let range = UffdioRange { start: addr, len };
+        loop {
+            // SAFETY: the kernel reads one live range for this ioctl.
+            if unsafe { libc::ioctl(self.0.as_raw_fd(), UFFDIO_UNREGISTER, &range) } >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
     pub(crate) fn register(&self, addr: u64, len: u64) -> io::Result<()> {
         let mut register = UffdioRegister {
             range_start: addr,
@@ -86,11 +113,5 @@ impl Uffd {
         }
 
         Ok(())
-    }
-}
-
-impl AsRawFd for Uffd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
     }
 }

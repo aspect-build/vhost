@@ -10,6 +10,8 @@ extern crate log;
 
 use std::fmt::{Display, Formatter};
 use std::net::Shutdown;
+#[cfg(feature = "postcopy")]
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,6 +128,8 @@ pub struct VhostUserDaemon<T: VhostUserBackend> {
     handler: Arc<Mutex<VhostUserHandler<T>>>,
     main_thread: Option<thread::JoinHandle<Result<()>>>,
     conn_state: Option<Arc<ConnectionState>>,
+    #[cfg(feature = "postcopy")]
+    postcopy: Arc<Mutex<handler::Postcopy>>,
 }
 
 impl<T> VhostUserDaemon<T>
@@ -144,13 +148,14 @@ where
         backend: T,
         atomic_mem: GuestMemoryAtomic<GuestMemoryMmap<T::Bitmap>>,
     ) -> Result<Self> {
-        let handler = Arc::new(Mutex::new(
-            VhostUserHandler::new(backend, atomic_mem).map_err(Error::NewVhostUserHandler)?,
-        ));
+        let handler =
+            VhostUserHandler::new(backend, atomic_mem).map_err(Error::NewVhostUserHandler)?;
 
         Ok(VhostUserDaemon {
             name,
-            handler,
+            #[cfg(feature = "postcopy")]
+            postcopy: handler.postcopy.clone(),
+            handler: Arc::new(Mutex::new(handler)),
             main_thread: None,
             conn_state: None,
         })
@@ -171,6 +176,12 @@ where
         &mut self,
         mut handler: BackendReqHandler<Mutex<VhostUserHandler<T>>>,
     ) -> Result<()> {
+        #[cfg(feature = "postcopy")]
+        {
+            let mut slot = self.postcopy.lock().unwrap_or_else(|e| e.into_inner());
+            slot.release();
+            *slot = handler::Postcopy::default();
+        }
         let state = Arc::new(ConnectionState {
             conn: handler.try_clone_connection().map_err(Error::StartDaemon)?,
             shutdown_requested: AtomicBool::new(false),
@@ -180,13 +191,21 @@ where
         let handle = thread::Builder::new()
             .name(self.name.clone())
             .spawn(move || {
-                let result = loop {
+                // Wake waiters on protocol error and unwind alike.
+                struct Close(Arc<ConnectionState>);
+
+                impl Drop for Close {
+                    fn drop(&mut self) {
+                        let _ = self.0.conn.shutdown(Shutdown::Both);
+                    }
+                }
+
+                let _close = Close(thread_state);
+                loop {
                     if let Err(e) = handler.handle_request().map_err(Error::HandleRequest) {
                         break Err(e);
                     }
-                };
-                let _ = thread_state.conn.shutdown(Shutdown::Both);
-                result
+                }
             })
             .map_err(Error::StartDaemon)?;
 
@@ -232,6 +251,55 @@ where
                 Ok(None) => continue,
             }
         }
+    }
+
+    /// Report whether postcopy was active before releasing pending faults.
+    #[cfg(feature = "postcopy")]
+    pub fn wait_with_postcopy(&mut self, disconnect: impl FnOnce(bool)) -> Result<()> {
+        if let Some(state) = &self.conn_state {
+            let mut fd = libc::pollfd {
+                fd: state.conn.as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            };
+            // Both peer exit and local shutdown wake this wait. The main
+            // thread may itself be faulting, so join only after releasing.
+            // SAFETY: fd is live and the array contains one entry.
+            while unsafe { libc::poll(&mut fd, 1, -1) } < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    let _ = state.conn.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+            let mut slot = self.postcopy.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            if slot.uffd.is_some() {
+                slot.aborted = true;
+                disconnect(true);
+                slot.release();
+            } else {
+                drop(slot);
+                disconnect(false);
+            }
+        }
+        let result = self.wait();
+        if matches!(
+            result,
+            Ok(())
+                | Err(Error::HandleRequest(
+                    VhostUserError::Disconnected | VhostUserError::PartialMessage
+                ))
+        ) && self
+            .postcopy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .setup_incomplete
+        {
+            return Err(Error::HandleRequest(VhostUserError::InvalidOperation(
+                "disconnected during postcopy setup",
+            )));
+        }
+        result
     }
 
     /// Wait for the thread handling the vhost-user socket connection to terminate.
@@ -326,6 +394,13 @@ impl<T: VhostUserBackend> Drop for VhostUserDaemon<T> {
     fn drop(&mut self) {
         if let Some(state) = self.conn_state.take() {
             let _ = state.conn.shutdown(Shutdown::Both);
+        }
+        #[cfg(feature = "postcopy")]
+        {
+            let mut slot = self.postcopy.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.aborted |= slot.uffd.is_some();
+            slot.release();
         }
     }
 }
